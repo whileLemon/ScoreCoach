@@ -1,6 +1,31 @@
 import Foundation
 import SwiftUI
 
+// MARK: - 跟练乐器
+
+enum PracticeInstrument: String, CaseIterable, Identifiable {
+    case piano
+    case cello
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .piano: return "钢琴"
+        case .cello: return "大提琴（音准）"
+        }
+    }
+
+    /// 根据谱面声部名称猜测乐器
+    static func suggested(partName: String) -> PracticeInstrument {
+        let name = partName.lowercased()
+        if name.contains("cello") || name.contains("violoncello") || name.contains("大提琴") {
+            return .cello
+        }
+        return .piano
+    }
+}
+
 // MARK: - 目标与结果
 
 struct PracticeTarget: Identifiable {
@@ -14,6 +39,7 @@ struct PracticeTarget: Identifiable {
 struct ObservedGroup {
     var time: TimeInterval
     var pitches: [Int]
+    var cents: [Int: Double] = [:]
 }
 
 enum NoteVerdict {
@@ -30,6 +56,8 @@ struct NoteResult: Identifiable {
     var expected: [Int]
     var played: [Int]
     var verdict: NoteVerdict
+    var rhythmErrorBeats: Double? = nil
+    var cents: Double? = nil
 }
 
 struct PracticeReport {
@@ -39,6 +67,7 @@ struct PracticeReport {
     var completeness: Double
     var results: [NoteResult]
     var extraCount: Int
+    var intonationAccuracy: Double? = nil
 
     static let empty = PracticeReport(score: 0, pitchAccuracy: 0, rhythmAccuracy: 0,
                                       completeness: 0, results: [], extraCount: 0)
@@ -48,6 +77,7 @@ enum FeedbackState {
     case idle
     case listening
     case correct
+    case warning(String)
     case wrong(String)
     case finished
 }
@@ -57,8 +87,12 @@ enum FeedbackState {
 @MainActor
 final class PracticeEngine: ObservableObject {
 
+    static let intonationToleranceCents = 20.0
+    static let rhythmToleranceBeats = 0.45
+
     let targets: [PracticeTarget]
     let partName: String
+    private(set) var instrument: PracticeInstrument
 
     @Published private(set) var isRunning = false
     @Published private(set) var currentIndex = 0
@@ -66,15 +100,47 @@ final class PracticeEngine: ObservableObject {
     @Published private(set) var report: PracticeReport?
     @Published private(set) var liveLevel: Float = 0
     @Published private(set) var liveMIDI: Int?
+    @Published private(set) var liveCents: Double?
+    @Published private(set) var rhythmHint: String?
     @Published private(set) var hitPitches: Set<Int> = []
     @Published private(set) var wrongCount = 0
+    @Published private(set) var intonationErrorCount = 0
 
     private let audio = AudioPipeline()
-    private var observed: [(midi: Int, start: TimeInterval)] = []
+
+    private struct ObservedNote {
+        let midi: Int
+        var cents: Double
+        let start: TimeInterval
+    }
+
+    private var observed: [ObservedNote] = []
     private var sessionStart: TimeInterval = 0
     private var lastWrongAt: TimeInterval = 0
     private var metronomeEnabled = false
     private var metronomeBPM = 80.0
+
+    // 大提琴音准：音高正确但音分超限时，等待用户把音调准
+    private var awaitingInTuneMIDI: Int?
+    // 节奏判定：已接受音符的时间与谱面位置
+    private var acceptedPairs: [(expected: Double, actual: TimeInterval)] = []
+    private var lastAcceptedAt: TimeInterval?
+    private var lastAcceptedOnset: Double?
+    private var rhythmHintTask: Task<Void, Never>?
+
+    init(score: ScoreDocument) {
+        let part = score.primaryPart
+        let name = part?.name ?? "乐器"
+        self.partName = name
+        self.targets = Self.buildTargets(from: part)
+        self.instrument = PracticeInstrument.suggested(partName: name)
+    }
+
+    /// 切换跟练乐器（开始时不可切换）
+    func setInstrument(_ newValue: PracticeInstrument) {
+        guard !isRunning else { return }
+        instrument = newValue
+    }
 
     /// 开关节拍器
     func setMetronome(_ enabled: Bool) {
@@ -86,12 +152,6 @@ final class PracticeEngine: ObservableObject {
     func setMetronomeTempo(_ bpm: Double) {
         metronomeBPM = min(160, max(40, bpm.rounded()))
         audio.setMetronome(enabled: metronomeEnabled, bpm: metronomeBPM)
-    }
-
-    init(score: ScoreDocument) {
-        let part = score.primaryPart
-        self.partName = part?.name ?? "乐器"
-        self.targets = Self.buildTargets(from: part)
     }
 
     var currentTarget: PracticeTarget? {
@@ -112,12 +172,23 @@ final class PracticeEngine: ObservableObject {
         currentIndex = 0
         hitPitches = []
         wrongCount = 0
+        intonationErrorCount = 0
         report = nil
         feedback = .listening
+        awaitingInTuneMIDI = nil
+        acceptedPairs.removeAll()
+        lastAcceptedAt = nil
+        lastAcceptedOnset = nil
+        rhythmHintTask?.cancel()
+        rhythmHint = nil
+        liveCents = nil
         sessionStart = ProcessInfo.processInfo.systemUptime
 
-        audio.onNoteStart = { [weak self] midi, time in
-            Task { @MainActor in self?.handleNote(midi: midi, at: time) }
+        audio.onNoteStart = { [weak self] midi, cents, time in
+            Task { @MainActor in self?.handleNote(midi: midi, cents: cents, at: time) }
+        }
+        audio.onPitchUpdate = { [weak self] midi, cents, time in
+            Task { @MainActor in self?.handlePitchUpdate(midi: midi, cents: cents, at: time) }
         }
         audio.onNoteEnd = { _, _, _ in }
 
@@ -137,8 +208,15 @@ final class PracticeEngine: ObservableObject {
         isRunning = false
         levelTask?.cancel()
         liveLevel = 0
+        liveCents = nil
+        awaitingInTuneMIDI = nil
+        rhythmHintTask?.cancel()
+        rhythmHintTask = nil
+        rhythmHint = nil
         feedback = .finished
-        report = Self.grade(targets: targets, observed: observed)
+        let observedTuples = observed.map { (midi: $0.midi, cents: $0.cents, start: $0.start) }
+        report = Self.grade(targets: targets, observed: observedTuples,
+                            checkIntonation: instrument == .cello)
     }
 
     private var levelTask: Task<Void, Never>?
@@ -150,35 +228,77 @@ final class PracticeEngine: ObservableObject {
                 guard let self else { return }
                 self.liveLevel = self.audio.level
                 self.liveMIDI = self.audio.currentMIDI
+                self.liveCents = self.audio.currentCents
             }
         }
     }
 
     // MARK: 实时判定
 
-    private func handleNote(midi: Int, at time: TimeInterval) {
+    private func handleNote(midi: Int, cents: Double, at time: TimeInterval) {
         guard isRunning else { return }
-        observed.append((midi, time))
+        observed.append(ObservedNote(midi: midi, cents: cents, start: time))
+        awaitingInTuneMIDI = nil
 
         guard let target = currentTarget else { return }
 
         if target.pitches.contains(midi) {
-            hitPitches.insert(midi)
-            if Set(target.pitches).isSubset(of: hitPitches) {
-                feedback = .correct
-                hitPitches = []
-                advance()
-            } else {
-                feedback = .correct
+            if instrument == .cello, abs(cents) > Self.intonationToleranceCents {
+                // 音高对了但音不准：等用户调准，通过 handlePitchUpdate 再判定通过
+                awaitingInTuneMIDI = midi
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastWrongAt > 0.35 {
+                    lastWrongAt = now
+                    intonationErrorCount += 1
+                    let amount = Int(abs(cents).rounded())
+                    feedback = .warning(cents > 0
+                        ? "\(Self.name(midi)) 偏高 +\(amount) 音分，请往低调一点"
+                        : "\(Self.name(midi)) 偏低 -\(amount) 音分，请往高调一点")
+                }
+                return
             }
+            acceptNote(midi: midi, cents: cents, at: time, target: target)
         } else {
             wrongCount += 1
             let now = ProcessInfo.processInfo.systemUptime
             if now - lastWrongAt > 0.35 {
                 lastWrongAt = now
                 let expected = target.pitches.map { Self.name($0) }.joined(separator: " ")
-                feedback = .wrong("期望 \(expected)，听到 \(Self.name(midi))")
+                feedback = .wrong("错音：期望 \(expected)，听到 \(Self.name(midi))")
             }
+        }
+    }
+
+    /// 大提琴模式下持续发声的音准变化：调准后立即通过
+    private func handlePitchUpdate(midi: Int, cents: Double, at time: TimeInterval) {
+        guard isRunning else { return }
+        guard instrument == .cello,
+              awaitingInTuneMIDI == midi,
+              abs(cents) <= Self.intonationToleranceCents,
+              let target = currentTarget,
+              target.pitches.contains(midi) else { return }
+        if let index = observed.indices.last, observed[index].midi == midi {
+            observed[index].cents = cents
+        }
+        acceptNote(midi: midi, cents: cents, at: time, target: target)
+    }
+
+    private func acceptNote(midi: Int, cents: Double, at time: TimeInterval, target: PracticeTarget) {
+        awaitingInTuneMIDI = nil
+        if let hint = evaluateRhythm(for: target, at: time) {
+            showRhythmHint(hint)
+        }
+        acceptedPairs.append((expected: target.onset, actual: time))
+        lastAcceptedAt = time
+        lastAcceptedOnset = target.onset
+
+        hitPitches.insert(midi)
+        if Set(target.pitches).isSubset(of: hitPitches) {
+            feedback = .correct
+            hitPitches = []
+            advance()
+        } else {
+            feedback = .correct
         }
     }
 
@@ -193,9 +313,64 @@ final class PracticeEngine: ObservableObject {
     func skipCurrent() {
         guard isRunning else { return }
         hitPitches = []
+        awaitingInTuneMIDI = nil
+        rhythmHint = nil
         advance()
         if feedback.isFinished { return }
         feedback = .listening
+    }
+
+    // MARK: 节奏判定
+
+    private func evaluateRhythm(for target: PracticeTarget, at time: TimeInterval) -> String? {
+        guard let lastAt = lastAcceptedAt, let lastOnset = lastAcceptedOnset else { return nil }
+        let expectedQuarters = target.onset - lastOnset
+        guard expectedQuarters > 0.05 else { return nil }
+        let actual = time - lastAt
+        // 停顿过久不按节奏问题处理
+        guard actual > 0.08, actual < expectedQuarters * 6 + 4 else { return nil }
+
+        let secondsPerQuarter: Double
+        if metronomeEnabled {
+            secondsPerQuarter = 60.0 / metronomeBPM
+        } else if let adaptive = adaptiveSecondsPerQuarter {
+            secondsPerQuarter = adaptive
+        } else {
+            return nil
+        }
+        guard secondsPerQuarter > 0.05 else { return nil }
+
+        let errorBeats = (actual - expectedQuarters * secondsPerQuarter) / secondsPerQuarter
+        guard abs(errorBeats) >= Self.rhythmToleranceBeats else { return nil }
+        return errorBeats > 0
+            ? "节奏偏慢约 \(String(format: "%.1f", errorBeats)) 拍"
+            : "节奏偏快约 \(String(format: "%.1f", -errorBeats)) 拍"
+    }
+
+    /// 未开节拍器时根据已经弹过的音估计速度（秒/四分音符）
+    private var adaptiveSecondsPerQuarter: Double? {
+        guard let first = acceptedPairs.first, acceptedPairs.count >= 3 else { return nil }
+        var ratios: [Double] = []
+        for pair in acceptedPairs.dropFirst() {
+            let expectedDelta = pair.expected - first.expected
+            let actualDelta = pair.actual - first.actual
+            if expectedDelta > 0.5, actualDelta > 0.05 {
+                ratios.append(actualDelta / expectedDelta)
+            }
+        }
+        guard !ratios.isEmpty else { return nil }
+        ratios.sort()
+        return ratios[ratios.count / 2]
+    }
+
+    private func showRhythmHint(_ text: String) {
+        rhythmHint = text
+        rhythmHintTask?.cancel()
+        rhythmHintTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            guard !Task.isCancelled else { return }
+            self?.rhythmHint = nil
+        }
     }
 
     // MARK: 构图练习目标
@@ -230,17 +405,28 @@ final class PracticeEngine: ObservableObject {
 
     // MARK: 打分
 
-    static func grade(targets: [PracticeTarget], observed: [(midi: Int, start: TimeInterval)]) -> PracticeReport {
+    static func grade(targets: [PracticeTarget],
+                      observed: [(midi: Int, cents: Double, start: TimeInterval)],
+                      checkIntonation: Bool = false) -> PracticeReport {
         guard !targets.isEmpty else { return .empty }
 
         let groups = cluster(observed)
         let alignment = align(targets: targets, observed: groups)
 
+        var timingPairs: [(expected: Double, actual: Double)] = []
+        for item in alignment {
+            if case .matched(let targetIndex, let observedIndex) = item {
+                timingPairs.append((targets[targetIndex].onset, groups[observedIndex].time))
+            }
+        }
+        let slope = tempoSlope(for: timingPairs)
+
         var results: [NoteResult] = []
         var pitchScore = 0.0
-        var timingPairs: [(expected: Double, actual: Double)] = []
         var matchedCount = 0
         var extraCount = 0
+        var centCount = 0
+        var inTuneCount = 0
 
         for item in alignment {
             switch item {
@@ -250,12 +436,28 @@ final class PracticeEngine: ObservableObject {
                 matchedCount += 1
                 let distance = pitchDistance(target.pitches, group.pitches)
                 pitchScore += max(0, 1 - distance)
-                timingPairs.append((target.onset, group.time))
                 let verdict: NoteVerdict = distance < 0.01 ? .correct : (distance < 0.6 ? .partial : .wrong)
+
+                var cents: Double? = nil
+                let available = target.pitches.compactMap { group.cents[$0] }
+                if !available.isEmpty {
+                    let average = available.reduce(0, +) / Double(available.count)
+                    cents = average
+                    centCount += 1
+                    if abs(average) <= intonationToleranceCents { inTuneCount += 1 }
+                }
+
+                var rhythmError: Double? = nil
+                if let slope, slope > 0.01 {
+                    rhythmError = (group.time - target.onset * slope) / slope
+                }
+
                 results.append(NoteResult(measure: target.measure,
                                           expected: target.pitches,
                                           played: group.pitches,
-                                          verdict: verdict))
+                                          verdict: verdict,
+                                          rhythmErrorBeats: rhythmError,
+                                          cents: cents))
             case .missed(let targetIndex):
                 let target = targets[targetIndex]
                 results.append(NoteResult(measure: target.measure,
@@ -272,6 +474,9 @@ final class PracticeEngine: ObservableObject {
         let pitchAccuracy = pitchScore / Double(targets.count)
         let completeness = Double(matchedCount) / Double(targets.count)
         let rhythmAccuracy = rhythmScore(pairs: timingPairs)
+        let intonationAccuracy: Double? = (checkIntonation && centCount > 0)
+            ? Double(inTuneCount) / Double(centCount)
+            : nil
 
         let score = Int((100 * (0.6 * pitchAccuracy + 0.25 * rhythmAccuracy + 0.15 * completeness)).rounded())
         return PracticeReport(score: max(0, min(100, score)),
@@ -279,20 +484,23 @@ final class PracticeEngine: ObservableObject {
                               rhythmAccuracy: rhythmAccuracy,
                               completeness: completeness,
                               results: results,
-                              extraCount: extraCount)
+                              extraCount: extraCount,
+                              intonationAccuracy: intonationAccuracy)
     }
 
-    private static func rhythmScore(pairs: [(expected: Double, actual: Double)]) -> Double {
-        guard pairs.count >= 3 else { return pairs.isEmpty ? 0 : 0.7 }
-
-        // 用中位数估计“演奏时间 / 谱面位置”的斜率，容忍整体速度差异
+    private static func tempoSlope(for pairs: [(expected: Double, actual: Double)]) -> Double? {
         var ratios: [Double] = []
         for pair in pairs where pair.expected > 0.5 {
             ratios.append(pair.actual / pair.expected)
         }
+        guard !ratios.isEmpty else { return nil }
         ratios.sort()
-        let slope = ratios.isEmpty ? 0.5 : ratios[ratios.count / 2]
-        guard slope > 0.01 else { return 0 }
+        return ratios[ratios.count / 2]
+    }
+
+    private static func rhythmScore(pairs: [(expected: Double, actual: Double)]) -> Double {
+        guard pairs.count >= 3 else { return pairs.isEmpty ? 0 : 0.7 }
+        guard let slope = tempoSlope(for: pairs), slope > 0.01 else { return 0 }
 
         var total = 0.0
         for pair in pairs {
@@ -303,18 +511,25 @@ final class PracticeEngine: ObservableObject {
         return total / Double(pairs.count)
     }
 
-    private static func cluster(_ observed: [(midi: Int, start: TimeInterval)]) -> [ObservedGroup] {
+    private static func cluster(_ observed: [(midi: Int, cents: Double, start: TimeInterval)]) -> [ObservedGroup] {
         guard !observed.isEmpty else { return [] }
         let sorted = observed.sorted { $0.start < $1.start }
         var groups: [ObservedGroup] = []
-        var current = ObservedGroup(time: sorted[0].start, pitches: [sorted[0].midi])
+        var current = ObservedGroup(time: sorted[0].start,
+                                    pitches: [sorted[0].midi],
+                                    cents: [sorted[0].midi: sorted[0].cents])
 
         for item in sorted.dropFirst() {
             if item.start - current.time < 0.16 {
-                if !current.pitches.contains(item.midi) { current.pitches.append(item.midi) }
+                if !current.pitches.contains(item.midi) {
+                    current.pitches.append(item.midi)
+                    current.cents[item.midi] = item.cents
+                }
             } else {
                 groups.append(current)
-                current = ObservedGroup(time: item.start, pitches: [item.midi])
+                current = ObservedGroup(time: item.start,
+                                        pitches: [item.midi],
+                                        cents: [item.midi: item.cents])
             }
         }
         groups.append(current)

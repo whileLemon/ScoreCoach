@@ -7,9 +7,12 @@ final class AudioPipeline: ObservableObject {
     @Published private(set) var isRunning = false
     @Published private(set) var level: Float = 0
     @Published private(set) var currentMIDI: Int?
+    @Published private(set) var currentCents: Double?
 
-    /// 检测到一个稳定的音开始时回调（MIDI 音高、相对开始的秒数）
-    var onNoteStart: ((Int, TimeInterval) -> Void)?
+    /// 检测到一个稳定的音开始时回调（MIDI 音高、音分偏差、相对开始的秒数）
+    var onNoteStart: ((Int, Double, TimeInterval) -> Void)?
+    /// 持续发声时每帧回调（MIDI 音高、音分偏差、相对开始的秒数）
+    var onPitchUpdate: ((Int, Double, TimeInterval) -> Void)?
     /// 音结束时回调
     var onNoteEnd: ((Int, TimeInterval, TimeInterval) -> Void)?
 
@@ -32,6 +35,7 @@ final class AudioPipeline: ObservableObject {
     private var candidateMIDI: Int?
     private var candidateFrames = 0
     private var candidateStart: TimeInterval = 0
+    private var candidateCents: Double = 0
     private var activeNote: (midi: Int, start: TimeInterval)?
 
     private let minFrequency: Double = 60      // 大提琴最低音 C2 约 65Hz，留一点余量
@@ -82,6 +86,7 @@ final class AudioPipeline: ObservableObject {
         DispatchQueue.main.async {
             self.level = 0
             self.currentMIDI = nil
+            self.currentCents = nil
         }
     }
 
@@ -181,19 +186,27 @@ final class AudioPipeline: ObservableObject {
             candidateFrames = 0
             if let note = activeNote {
                 activeNote = nil
-                DispatchQueue.main.async { self.currentMIDI = nil }
+                DispatchQueue.main.async {
+                    self.currentMIDI = nil
+                    self.currentCents = nil
+                }
                 onNoteEnd?(note.midi, note.start, time)
             }
             return
         }
 
-        DispatchQueue.main.async { self.currentMIDI = detection.midi }
+        DispatchQueue.main.async {
+            self.currentMIDI = detection.midi
+            self.currentCents = detection.cents
+        }
+        onPitchUpdate?(detection.midi, detection.cents, time)
 
         if let candidate = candidateMIDI, candidate == detection.midi {
             candidateFrames += 1
+            candidateCents = detection.cents
             if candidateFrames == 3, activeNote == nil {
                 activeNote = (detection.midi, candidateStart)
-                onNoteStart?(detection.midi, candidateStart)
+                onNoteStart?(detection.midi, candidateCents, candidateStart)
             }
         } else {
             if let note = activeNote, note.midi != detection.midi {
@@ -204,6 +217,7 @@ final class AudioPipeline: ObservableObject {
                 candidateMIDI = detection.midi
                 candidateFrames = 1
                 candidateStart = time
+                candidateCents = detection.cents
             }
         }
     }
@@ -217,6 +231,7 @@ enum YIN {
         var midi: Int
         var frequency: Double
         var clarity: Double
+        var cents: Double
     }
 
     static func detect(_ buffer: [Float], sampleRate: Double,
@@ -298,7 +313,8 @@ enum YIN {
 
         let midi = 69 + 12 * log2(frequency / 440)
         let rounded = Int(midi.rounded())
+        let cents = (midi - Double(rounded)) * 100
         let clarity = max(0, 1 - normalized[bestLag])
-        return Detection(midi: rounded, frequency: frequency, clarity: clarity)
+        return Detection(midi: rounded, frequency: frequency, clarity: clarity, cents: cents)
     }
 }

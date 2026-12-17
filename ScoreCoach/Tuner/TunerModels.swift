@@ -67,22 +67,41 @@ enum ScaleNote: Int, CaseIterable, Identifiable {
         let note: ScaleNote
         let octave: Int
         let distance: Frequency.MusicalDistance
+        var referenceA4: Double = 440
 
-        var frequency: Frequency { note.frequency.shifted(byOctaves: octave) }
+        var frequency: Frequency {
+            ScaleNote.standardFrequency(midi: ScaleNote.midi(note: note, octave: octave),
+                                        referenceA4: referenceA4)
+        }
     }
 
-    /// 找到最接近指定频率的音名与八度（A4 = 440 Hz）
-    static func closestNote(to frequency: Frequency) -> Match {
+    static let defaultReferenceA4 = 440.0
+    static let referenceRange = 415.0...466.0
+
+    static func midi(note: ScaleNote, octave: Int) -> Int {
+        (octave + 1) * 12 + note.rawValue
+    }
+
+    /// 某个 MIDI 音高在指定基准音（A4）下的频率
+    static func standardFrequency(midi: Int, referenceA4: Double = defaultReferenceA4) -> Frequency {
+        Frequency(hertz: referenceA4 * pow(2.0, Double(midi - 69) / 12.0))
+    }
+
+    /// 找到最接近指定频率的音名与八度（默认 A4 = 440 Hz，可指定其他基准音）
+    static func closestNote(to frequency: Frequency, referenceA4: Double = defaultReferenceA4) -> Match {
         guard frequency.hertz > 0 else {
-            return Match(note: .A, octave: 4, distance: Frequency.MusicalDistance(cents: 0))
+            return Match(note: .A, octave: 4,
+                         distance: Frequency.MusicalDistance(cents: 0),
+                         referenceA4: referenceA4)
         }
-        let midi = 69.0 + 12.0 * log2(frequency.hertz / 440.0)
+        let midi = 69.0 + 12.0 * log2(frequency.hertz / referenceA4)
         let rounded = Int(midi.rounded())
         let index = ((rounded % 12) + 12) % 12
         let note = ScaleNote(rawValue: index) ?? .A
-        let octave = rounded / 12 - 1
-        let distance = note.frequency.shifted(byOctaves: octave).distance(to: frequency)
-        return Match(note: note, octave: octave, distance: distance)
+        let octave = Int(floor(Double(rounded) / 12.0)) - 1
+        let expected = standardFrequency(midi: rounded, referenceA4: referenceA4)
+        let distance = expected.distance(to: frequency)
+        return Match(note: note, octave: octave, distance: distance, referenceA4: referenceA4)
     }
 
     /// 升号与降号两种写法
@@ -119,6 +138,44 @@ enum ScaleNote: Int, CaseIterable, Identifiable {
         case .ASharp_BFlat: return 29.13524
         case .B:            return 30.86771
         }
+    }
+}
+
+/// 大提琴四根空弦，用于播放校准音
+enum CelloString: String, CaseIterable, Identifiable {
+    case c2, g2, d3, a3
+
+    var id: String { rawValue }
+
+    var midi: Int {
+        switch self {
+        case .c2: return 36
+        case .g2: return 43
+        case .d3: return 50
+        case .a3: return 57
+        }
+    }
+
+    var name: String {
+        switch self {
+        case .c2: return "C2"
+        case .g2: return "G2"
+        case .d3: return "D3"
+        case .a3: return "A3"
+        }
+    }
+
+    var stringTitle: String {
+        switch self {
+        case .c2: return "C 弦"
+        case .g2: return "G 弦"
+        case .d3: return "D 弦"
+        case .a3: return "A 弦"
+        }
+    }
+
+    func frequency(referenceA4: Double) -> Frequency {
+        ScaleNote.standardFrequency(midi: midi, referenceA4: referenceA4)
     }
 }
 

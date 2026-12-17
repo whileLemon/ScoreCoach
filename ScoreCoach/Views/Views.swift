@@ -326,13 +326,16 @@ struct PracticeView: View {
     let document: ScoreDocument
     @StateObject private var renderer = ScoreRenderer()
     @StateObject private var engine: PracticeEngine
+    @State private var instrument: PracticeInstrument
     @State private var showReport = false
     @State private var metronomeOn = false
     @State private var metronomeTempo: Double = 80
 
     init(document: ScoreDocument) {
         self.document = document
-        _engine = StateObject(wrappedValue: PracticeEngine(score: document))
+        let practiceEngine = PracticeEngine(score: document)
+        _engine = StateObject(wrappedValue: practiceEngine)
+        _instrument = State(initialValue: practiceEngine.instrument)
     }
 
     var body: some View {
@@ -345,6 +348,24 @@ struct PracticeView: View {
         }
         .navigationTitle("跟练")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Picker("跟练乐器", selection: $instrument) {
+                        ForEach(PracticeInstrument.allCases) { item in
+                            Text(item.title).tag(item)
+                        }
+                    }
+                } label: {
+                    Label(instrument == .cello ? "大提琴" : "钢琴", systemImage: "music.note")
+                        .labelStyle(.titleAndIcon)
+                }
+                .disabled(engine.isRunning)
+            }
+        }
+        .onChange(of: instrument) { _, newValue in
+            engine.setInstrument(newValue)
+        }
         .onChange(of: engine.currentIndex) { _, _ in
             if let target = engine.currentTarget {
                 renderer.focus(measure: max(0, target.measure - 1))
@@ -369,6 +390,11 @@ struct PracticeView: View {
                 Text(engine.progressText)
                     .font(.subheadline.weight(.medium))
                 Spacer()
+                if engine.instrument == .cello {
+                    Text("音准 \(engine.intonationErrorCount)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Text("错 \(engine.wrongCount)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -376,7 +402,8 @@ struct PracticeView: View {
 
             feedbackView
 
-            LevelMeter(level: engine.liveLevel, midi: engine.liveMIDI)
+            LevelMeter(level: engine.liveLevel, midi: engine.liveMIDI,
+                       cents: engine.instrument == .cello ? engine.liveCents : nil)
 
             HStack(spacing: 10) {
                 Button {
@@ -436,28 +463,45 @@ struct PracticeView: View {
 
     @ViewBuilder
     private var feedbackView: some View {
-        switch engine.feedback {
-        case .idle:
-            Text("戴上耳机，点开始后跟着谱子弹，弹对才前进")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        case .listening:
-            Text("在等你弹下一个音…")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        case .correct:
-            Text("对")
-                .font(.title3.weight(.semibold))
-                .foregroundStyle(.green)
-        case .wrong(let text):
-            Text(text)
-                .font(.footnote)
-                .foregroundStyle(.red)
-                .lineLimit(2)
-        case .finished:
-            Text("本轮结束，可以看报告或重来")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+        VStack(spacing: 4) {
+            switch engine.feedback {
+            case .idle:
+                Text(engine.instrument == .cello
+                     ? "戴上耳机，点开始后跟着谱子拉，音高和音准都要对才前进"
+                     : "戴上耳机，点开始后跟着谱子弹，弹对才前进")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            case .listening:
+                Text("在等你\(engine.instrument == .cello ? "拉" : "弹")下一个音…")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            case .correct:
+                Text("对")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.green)
+            case .warning(let text):
+                Text(text)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+            case .wrong(let text):
+                Text(text)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+            case .finished:
+                Text("本轮结束，可以看报告或重来")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let hint = engine.rhythmHint {
+                Text(hint)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.orange)
+            }
         }
     }
 }
@@ -465,6 +509,7 @@ struct PracticeView: View {
 struct LevelMeter: View {
     let level: Float
     let midi: Int?
+    var cents: Double? = nil
 
     var body: some View {
         HStack(spacing: 8) {
@@ -481,6 +526,14 @@ struct LevelMeter: View {
             Text(midi.map { PracticeEngine.name($0) } ?? "—")
                 .font(.system(.caption, design: .monospaced))
                 .frame(width: 44, alignment: .trailing)
+
+            if let cents {
+                let inTune = abs(cents) <= PracticeEngine.intonationToleranceCents
+                Text(String(format: "%+.0f¢", cents))
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(inTune ? .green : .orange)
+                    .frame(width: 46, alignment: .trailing)
+            }
         }
     }
 }
@@ -506,6 +559,9 @@ struct ReportView: View {
 
                 Section("拆解") {
                     metricRow("音准", report.pitchAccuracy)
+                    if let intonation = report.intonationAccuracy {
+                        metricRow("音分", intonation)
+                    }
                     metricRow("节奏", report.rhythmAccuracy)
                     metricRow("完整度", report.completeness)
                     HStack {
@@ -515,30 +571,39 @@ struct ReportView: View {
                     }
                 }
 
-                let problems = report.results.filter {
-                    switch $0.verdict {
-                    case .correct: return false
-                    default: return true
-                    }
+                let problems = report.results.filter { item in
+                    if item.verdict != .correct { return true }
+                    if let cents = item.cents, abs(cents) > PracticeEngine.intonationToleranceCents { return true }
+                    if let error = item.rhythmErrorBeats, abs(error) >= PracticeEngine.rhythmToleranceBeats { return true }
+                    return false
                 }
                 Section("需要再看的地方") {
                     if problems.isEmpty {
                         Text("没有明显问题").foregroundStyle(.secondary)
                     } else {
                         ForEach(problems.prefix(40)) { item in
-                            HStack(spacing: 8) {
-                                Text(item.measure > 0 ? "第 \(item.measure) 小节" : "多余")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 74, alignment: .leading)
-                                Text(item.expected.map { PracticeEngine.name($0) }.joined(separator: " "))
-                                    .font(.system(.caption, design: .monospaced))
-                                Image(systemName: "arrow.right")
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
-                                Text(item.played.isEmpty ? "未弹" : item.played.map { PracticeEngine.name($0) }.joined(separator: " "))
-                                    .font(.system(.caption, design: .monospaced))
-                                    .foregroundStyle(item.verdict == .missed ? .red : .orange)
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 8) {
+                                    Text(item.measure > 0 ? "第 \(item.measure) 小节" : "多余")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 74, alignment: .leading)
+                                    Text(item.expected.map { PracticeEngine.name($0) }.joined(separator: " "))
+                                        .font(.system(.caption, design: .monospaced))
+                                    Image(systemName: "arrow.right")
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                    Text(item.played.isEmpty ? "未弹" : item.played.map { PracticeEngine.name($0) }.joined(separator: " "))
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundStyle(item.verdict == .missed ? .red : .orange)
+                                }
+                                let tags = issueTags(for: item)
+                                if !tags.isEmpty {
+                                    Text(tags.joined(separator: " · "))
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.orange)
+                                        .padding(.leading, 82)
+                                }
                             }
                         }
                     }
@@ -564,6 +629,24 @@ struct ReportView: View {
                 .font(.system(.caption, design: .monospaced))
                 .frame(width: 44, alignment: .trailing)
         }
+    }
+
+    private func issueTags(for item: NoteResult) -> [String] {
+        var tags: [String] = []
+        switch item.verdict {
+        case .wrong: tags.append("错音")
+        case .missed: tags.append("漏弹")
+        case .extra: tags.append("多余")
+        case .partial: tags.append("未弹全")
+        case .correct: break
+        }
+        if let cents = item.cents, abs(cents) > PracticeEngine.intonationToleranceCents {
+            tags.append(String(format: "音准%@ %.0f 音分", cents > 0 ? "偏高" : "偏低", abs(cents)))
+        }
+        if let error = item.rhythmErrorBeats, abs(error) >= PracticeEngine.rhythmToleranceBeats {
+            tags.append(String(format: "节奏%@约 %.1f 拍", error > 0 ? "偏慢" : "偏快", abs(error)))
+        }
+        return tags
     }
 }
 
