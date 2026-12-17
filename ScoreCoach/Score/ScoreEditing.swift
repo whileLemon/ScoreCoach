@@ -776,6 +776,7 @@ struct ScoreCorrectionView: View {
     }
 
     let title: String
+    let reviewMeasures: [MeasureReview]
     let onApply: (String) -> Void
 
     @StateObject private var model: ScoreEditingModel
@@ -787,8 +788,10 @@ struct ScoreCorrectionView: View {
     @State private var hint: String?
     @State private var didAppear = false
 
-    init(xml: String, title: String, onApply: @escaping (String) -> Void) {
+    init(xml: String, title: String, reviewMeasures: [MeasureReview] = [],
+         onApply: @escaping (String) -> Void) {
         self.title = title
+        self.reviewMeasures = reviewMeasures
         self.onApply = onApply
         _model = StateObject(wrappedValue: ScoreEditingModel(xml: xml))
         _renderer = StateObject(wrappedValue: ScoreRenderer(zoom: 0.7))
@@ -805,6 +808,30 @@ struct ScoreCorrectionView: View {
                 .pickerStyle(.segmented)
                 .padding(.horizontal)
                 .padding(.vertical, 8)
+
+                if !reviewMeasures.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            Text("启发式建议（非置信度）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            ForEach(reviewMeasures) { item in
+                                Button {
+                                    renderer.followCursor(measure: max(0, item.measure - 1), beat: 0)
+                                    hint = "\(item.title)：\(item.reasons.joined(separator: "；"))"
+                                } label: {
+                                    Text(item.title)
+                                        .font(.caption.weight(item.severity >= 2 ? .semibold : .regular))
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(item.severity >= 2 ? .orange : .secondary)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(.horizontal)
+                    }
+                    .padding(.bottom, 6)
+                }
 
                 ScoreWebView(renderer: renderer)
                     .background(Color.white)

@@ -2,6 +2,7 @@ import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
 import VisionKit
+import AVFoundation
 
 // MARK: - 根视图
 
@@ -16,8 +17,6 @@ struct RootView: View {
                 .tabItem { Label("节拍器", systemImage: "metronome") }
             NavigationStack { TunerView() }
                 .tabItem { Label("调音器", systemImage: "tuningfork") }
-            SettingsView()
-                .tabItem { Label("设置", systemImage: "gearshape") }
         }
     }
 }
@@ -27,6 +26,7 @@ struct RootView: View {
 struct LibraryView: View {
     @EnvironmentObject private var library: ScoreLibrary
     @State private var importing = false
+    @State private var showShare = false
     @State private var errorMessage: String?
     @State private var renamingScore: StoredScore?
     @State private var renameText = ""
@@ -62,24 +62,45 @@ struct LibraryView: View {
                             Label("重命名", systemImage: "pencil")
                         }
                         .tint(.blue)
+                        ShareLink(item: score.url) {
+                            Label("分享", systemImage: "square.and.arrow.up")
+                        }
+                        .tint(.gray)
                     }
                 }
                 .onDelete { indexSet in
                     for index in indexSet { library.delete(library.scores[index]) }
                 }
             }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle("曲库")
             .navigationDestination(for: StoredScore.self) { score in
                 ScoreDetailView(score: score)
             }
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        showShare = true
+                    } label: {
+                        Label("共享曲库", systemImage: "person.2.wave.2")
+                            .labelStyle(.iconOnly)
+                            .font(.subheadline)
+                    }
+                    .accessibilityLabel("共享曲库")
                     Button {
                         importing = true
                     } label: {
                         Label("导入", systemImage: "square.and.arrow.down")
+                            .labelStyle(.iconOnly)
+                            .font(.subheadline)
                     }
+                    .accessibilityLabel("导入")
                 }
+            }
+            .sheet(isPresented: $showShare) {
+                LibraryShareView()
             }
             .fileImporter(isPresented: $importing,
                           allowedContentTypes: [UTType(filenameExtension: "musicxml") ?? .xml, .xml],
@@ -216,7 +237,9 @@ struct ScoreDetailView: View {
         }
         .sheet(isPresented: $showCorrection) {
             if let document {
-                ScoreCorrectionView(xml: document.musicXML, title: document.title) { xml in
+                ScoreCorrectionView(xml: document.musicXML,
+                                    title: document.title,
+                                    reviewMeasures: ScoreReviewAnalyzer.review(document: document)) { xml in
                     applyCorrection(xml)
                 }
             }
@@ -330,16 +353,32 @@ struct PracticeView: View {
     @State private var showReport = false
     @State private var metronomeOn = false
     @State private var metronomeTempo: Double = 80
+    @State private var reviewMeasures: [MeasureReview]
 
     init(document: ScoreDocument) {
         self.document = document
         let practiceEngine = PracticeEngine(score: document)
         _engine = StateObject(wrappedValue: practiceEngine)
         _instrument = State(initialValue: practiceEngine.instrument)
+        _reviewMeasures = State(initialValue: ScoreReviewAnalyzer.review(document: document))
     }
 
     var body: some View {
         VStack(spacing: 0) {
+            if !reviewMeasures.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(reviewNoticeText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.1))
+            }
+
             ScoreWebView(renderer: renderer)
                 .frame(maxHeight: .infinity)
                 .onAppear { renderer.load(document.musicXML) }
@@ -351,6 +390,28 @@ struct PracticeView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
+                    Picker("练习声部", selection: Binding(
+                        get: { engine.selectedOptionID },
+                        set: { id in
+                            engine.setOption(id)
+                            instrument = engine.instrument
+                        }
+                    )) {
+                        ForEach(engine.partOptions) { option in
+                            Text(option.isPolyphonic ? "\(option.title)（含多音）" : option.title)
+                                .tag(option.id)
+                        }
+                    }
+                    Divider()
+                    Picker("跟练模式", selection: Binding(
+                        get: { engine.practiceMode },
+                        set: { engine.setMode($0) }
+                    )) {
+                        ForEach(PracticeMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    Divider()
                     Picker("跟练乐器", selection: $instrument) {
                         ForEach(PracticeInstrument.allCases) { item in
                             Text(item.title).tag(item)
@@ -367,10 +428,7 @@ struct PracticeView: View {
             engine.setInstrument(newValue)
         }
         .onChange(of: engine.currentIndex) { _, _ in
-            if let target = engine.currentTarget {
-                renderer.focus(measure: max(0, target.measure - 1))
-                renderer.setCursor(color: "#0FDC78")
-            }
+            syncCursorToTarget()
         }
         .onDisappear {
             if engine.isRunning {
@@ -379,16 +437,39 @@ struct PracticeView: View {
         }
         .sheet(isPresented: $showReport) {
             if let report = engine.report {
-                ReportView(report: report, onClose: { showReport = false })
+                ReportView(report: report,
+                           onClose: { showReport = false },
+                           onLocate: { measure in
+                               showReport = false
+                               let index = max(0, measure - 1)
+                               renderer.setCursor(color: "#0FDC78")
+                               renderer.followCursor(measure: index, beat: 0)
+                           })
             }
         }
+    }
+
+    private var reviewNoticeText: String {
+        let titles = reviewMeasures.prefix(4).map { $0.title }.joined(separator: "、")
+        let suffix = reviewMeasures.count > 4 ? " 等 \(reviewMeasures.count) 处" : ""
+        return "启发式核对建议（非模型置信度）：\(titles)\(suffix) 可能在拍数或音域上需确认，可在曲库「校正乐谱」查看"
+    }
+
+    /// 光标逐音跟随当前目标（小节 + 拍点），并让对应音符发光
+    private func syncCursorToTarget() {
+        guard let target = engine.currentTarget else { return }
+        let measure = max(0, target.measure - 1)
+        renderer.setCursor(color: "#0FDC78")
+        renderer.followCursor(measure: measure, beat: target.beat)
+        renderer.highlight(measure: measure, beat: target.beat)
     }
 
     private var statusPanel: some View {
         VStack(spacing: 12) {
             HStack {
-                Text(engine.progressText)
+                Text("\(engine.partName) · \(engine.progressText)")
                     .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
                 Spacer()
                 if engine.instrument == .cello {
                     Text("音准 \(engine.intonationErrorCount)")
@@ -428,6 +509,40 @@ struct PracticeView: View {
                 }
             }
 
+            if engine.instrument == .piano {
+                switch engine.polyphonicStatus {
+                case .preparing:
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("正在准备复音模型：准备完成前先按单音模式检测…")
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                case .active:
+                    Text("钢琴已启用 Basic Pitch 复音识别：和弦按同时发声判定，可提示漏音与左右手不同步")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                case .monoFallback(let reason):
+                    Text("当前为单音模式（\(reason)）：已自动回退到 YIN 单音检测，和弦仅校验主要音并排除统计")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                case .notPrepared:
+                    Text("钢琴将优先使用 Basic Pitch 复音识别；模型不可用时会自动回退到单音模式")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else if engine.practiceMode == .streaming {
+                Text("流式跟拍：不停顿连续拉完整段，光标自动跟随，结束后看全局报告")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
             HStack(spacing: 12) {
                 if engine.isRunning {
                     Button(role: .destructive) {
@@ -439,16 +554,46 @@ struct PracticeView: View {
                     }
                     .buttonStyle(.bordered)
 
-                    Button {
-                        engine.skipCurrent()
-                    } label: {
-                        Label("跳过", systemImage: "forward.fill")
+                    if engine.practiceMode == .waitForNote {
+                        Button {
+                            engine.skipCurrent()
+                        } label: {
+                            Label("跳过", systemImage: "forward.fill")
+                        }
+                        .buttonStyle(.bordered)
+
+                        if engine.lastAutoJumpFrom != nil {
+                            Button {
+                                engine.undoAutoJump()
+                            } label: {
+                                Label("撤回", systemImage: "arrow.uturn.backward")
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.orange)
+                        }
+
+                        if engine.currentIndex > 0 {
+                            Button {
+                                engine.previousTarget()
+                            } label: {
+                                Image(systemName: "backward.end.fill")
+                            }
+                            .buttonStyle(.bordered)
+                            .accessibilityLabel("回到上一音")
+                        }
                     }
-                    .buttonStyle(.bordered)
                 } else {
+                    if engine.report != nil {
+                        Button {
+                            showReport = true
+                        } label: {
+                            Label("报告", systemImage: "doc.text")
+                        }
+                        .buttonStyle(.bordered)
+                    }
                     Button {
                         engine.start()
-                        renderer.focus(measure: 0)
+                        syncCursorToTarget()
                     } label: {
                         Label("开始演奏", systemImage: "mic.fill")
                             .frame(maxWidth: .infinity)
@@ -472,7 +617,9 @@ struct PracticeView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             case .listening:
-                Text("在等你\(engine.instrument == .cello ? "拉" : "弹")下一个音…")
+                Text(engine.practiceMode == .streaming
+                     ? "正在跟拍中，连续\(engine.instrument == .cello ? "拉" : "弹")下去即可…"
+                     : "在等你\(engine.instrument == .cello ? "拉" : "弹")下一个音…")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             case .correct:
@@ -501,6 +648,13 @@ struct PracticeView: View {
                 Text(hint)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.orange)
+            }
+
+            if engine.instrument == .cello {
+                Text("安静环境、靠近麦克风收音更准；置信度不足时会提示“无法可靠判断”，不会直接判错")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .multilineTextAlignment(.center)
             }
         }
     }
@@ -543,38 +697,143 @@ struct LevelMeter: View {
 struct ReportView: View {
     let report: PracticeReport
     let onClose: () -> Void
+    var onLocate: ((Int) -> Void)? = nil
+    @StateObject private var player = ReportAudioPlayer()
 
     var body: some View {
         NavigationStack {
             List {
-                Section {
+                Section("本轮概览") {
                     HStack {
+                        Text("综合参考分")
+                        Spacer()
                         Text("\(report.score)")
-                            .font(.system(size: 56, weight: .bold, design: .rounded))
-                        Text("分")
-                            .font(.title3)
+                            .font(.title2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("总分只是粗略参考，不代表教学结论；请结合下面的分项指标与具体错处看。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if report.chordTargetCount > 0 {
+                        Text(report.polyphonicVerified
+                             ? "本轮含 \(report.chordTargetCount) 个多音/和弦目标：已用 Basic Pitch 复音识别按同时发声校验并计入统计。"
+                             : "本轮含 \(report.chordTargetCount) 个多音/和弦目标：当前单音检测仅校验主要音，已从错音与完整度统计中排除。")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                Section("拆解") {
-                    metricRow("音准", report.pitchAccuracy)
-                    if let intonation = report.intonationAccuracy {
-                        metricRow("音分", intonation)
+                Section("错音与漏音") {
+                    metricRow("音准（按谱面对齐）", report.pitchAccuracy)
+                    HStack(spacing: 12) {
+                        countChip("错音", report.wrongPitchCount, .red)
+                        countChip("未弹全", report.partialCount, .orange)
+                        countChip("漏音", report.missedCount, .red)
+                        countChip("多余", report.extraCount, .secondary)
                     }
-                    metricRow("节奏", report.rhythmAccuracy)
-                    metricRow("完整度", report.completeness)
-                    HStack {
-                        Text("多余音符")
-                        Spacer()
-                        Text("\(report.extraCount)").foregroundStyle(.secondary)
+                }
+
+                Section("起音与音准") {
+                    if let intonation = report.intonationAccuracy {
+                        metricRow("音分达标率（|偏差|≤20¢）", intonation)
+                    } else {
+                        Text("当前模式不统计音分（大提琴模式会统计起音与稳定段的音准）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if !report.intonationProfile.isEmpty {
+                    Section("分弦音准画像") {
+                        ForEach(report.intonationProfile) { item in
+                            HStack {
+                                Text(item.label)
+                                Spacer()
+                                Text(String(format: "%+.0f¢", item.medianCents))
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(abs(item.medianCents) > PracticeEngine.intonationToleranceCents ? .orange : .green)
+                                Text("(\(item.count) 音)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Text(item.advice)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+
+                Section("节拍与速度") {
+                    if let deviation = report.averageRhythmDeviationBeats {
+                        HStack {
+                            Text("平均节拍偏差")
+                            Spacer()
+                            Text(String(format: "%.2f 拍", deviation))
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(deviation >= PracticeEngine.rhythmToleranceBeats ? .orange : .green)
+                        }
+                    }
+                    metricRow("节拍稳定度", report.rhythmAccuracy)
+                    if !report.tempoDrift.isEmpty, let baseline = report.baselineBPM {
+                        Text(String(format: "整体平均约 %.0f BPM，以下小节明显偏离：", baseline))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        ForEach(report.tempoDrift) { point in
+                            Text(String(format: "第 %d 小节约 %.0f BPM", point.measure, point.bpm))
+                                .font(.caption)
+                        }
+                    }
+                }
+
+                Section("时值保持") {
+                    if let durationAccuracy = report.durationAccuracy {
+                        metricRow("保持达标率（≥期望 60%）", durationAccuracy)
+                    } else if report.polyphonicVerified {
+                        Text("复音模式（Basic Pitch）暂不统计时值保持；仅单音/大提琴模式统计时值保持。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("仅单音/大提琴模式统计时值保持；本轮缺少完整的收音时长数据（需要等音自然结束或换音）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if let url = report.recordingURL, !measureStarts.isEmpty {
+                    Section("按小节回放录音") {
+                        ForEach(measureStarts, id: \.measure) { entry in
+                            HStack {
+                                Text("第 \(entry.measure) 小节")
+                                    .font(.subheadline)
+                                Spacer()
+                                Button {
+                                    player.toggle(url: url, itemID: "measure-\(entry.measure)",
+                                                 startTime: max(0, entry.time - 0.4))
+                                } label: {
+                                    Image(systemName: player.playingID == "measure-\(entry.measure)" ? "stop.circle.fill" : "play.circle")
+                                        .font(.title3)
+                                }
+                                .buttonStyle(.borderless)
+                                if let onLocate {
+                                    Button {
+                                        onLocate(entry.measure)
+                                    } label: {
+                                        Image(systemName: "scope")
+                                            .font(.body)
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                        }
                     }
                 }
 
                 let problems = report.results.filter { item in
+                    if item.isChordTarget && !report.polyphonicVerified { return false }
                     if item.verdict != .correct { return true }
                     if let cents = item.cents, abs(cents) > PracticeEngine.intonationToleranceCents { return true }
                     if let error = item.rhythmErrorBeats, abs(error) >= PracticeEngine.rhythmToleranceBeats { return true }
+                    if !item.suggestions.isEmpty { return true }
                     return false
                 }
                 Section("需要再看的地方") {
@@ -596,12 +855,39 @@ struct ReportView: View {
                                     Text(item.played.isEmpty ? "未弹" : item.played.map { PracticeEngine.name($0) }.joined(separator: " "))
                                         .font(.system(.caption, design: .monospaced))
                                         .foregroundStyle(item.verdict == .missed ? .red : .orange)
+                                    Spacer()
+                                    if let url = report.recordingURL, let time = item.time, time >= 0 {
+                                        Button {
+                                            player.toggle(url: url, itemID: item.id.uuidString,
+                                                         startTime: max(0, time - 3.5))
+                                        } label: {
+                                            Image(systemName: player.playingID == item.id.uuidString ? "stop.circle.fill" : "play.circle")
+                                                .font(.title3)
+                                        }
+                                        .buttonStyle(.borderless)
+                                    }
+                                    if let onLocate, item.measure > 0 {
+                                        Button {
+                                            player.stop()
+                                            onLocate(item.measure)
+                                        } label: {
+                                            Image(systemName: "scope")
+                                                .font(.body)
+                                        }
+                                        .buttonStyle(.borderless)
+                                    }
                                 }
                                 let tags = issueTags(for: item)
                                 if !tags.isEmpty {
                                     Text(tags.joined(separator: " · "))
                                         .font(.caption2.weight(.medium))
                                         .foregroundStyle(.orange)
+                                        .padding(.leading, 82)
+                                }
+                                ForEach(item.suggestions, id: \.self) { suggestion in
+                                    Text("· \(suggestion)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
                                         .padding(.leading, 82)
                                 }
                             }
@@ -613,10 +899,40 @@ struct ReportView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { onClose() }
+                    Button("完成") {
+                        player.stop()
+                        onClose()
+                    }
                 }
             }
+            .onDisappear { player.stop() }
         }
+    }
+
+    /// 每个小节第一次出现的时间点，用于按小节回放
+    private var measureStarts: [(measure: Int, time: TimeInterval)] {
+        var earliest: [Int: TimeInterval] = [:]
+        for item in report.results {
+            guard item.measure > 0, let time = item.time else { continue }
+            if let existing = earliest[item.measure] {
+                earliest[item.measure] = min(existing, time)
+            } else {
+                earliest[item.measure] = time
+            }
+        }
+        return earliest.map { (measure: $0.key, time: $0.value) }.sorted { $0.measure < $1.measure }
+    }
+
+    private func countChip(_ title: String, _ value: Int, _ color: Color) -> some View {
+        VStack(spacing: 2) {
+            Text("\(value)")
+                .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                .foregroundStyle(value == 0 ? Color.secondary : color)
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     private func metricRow(_ title: String, _ value: Double) -> some View {
@@ -647,6 +963,45 @@ struct ReportView: View {
             tags.append(String(format: "节奏%@约 %.1f 拍", error > 0 ? "偏慢" : "偏快", abs(error)))
         }
         return tags
+    }
+}
+
+/// 报告页的录音回放器：点某条问题直接从该处前几秒开始播放
+final class ReportAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
+    @Published private(set) var playingID: String?
+    private var player: AVAudioPlayer?
+
+    func toggle(url: URL, itemID: String, startTime: TimeInterval) {
+        if playingID == itemID {
+            stop()
+            return
+        }
+        stop()
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+            try AVAudioSession.sharedInstance().setActive(true)
+            let audioPlayer = try AVAudioPlayer(contentsOf: url)
+            audioPlayer.delegate = self
+            audioPlayer.currentTime = min(max(0, startTime), max(0, audioPlayer.duration - 0.1))
+            audioPlayer.play()
+            player = audioPlayer
+            playingID = itemID
+        } catch {
+            stop()
+        }
+    }
+
+    func stop() {
+        player?.stop()
+        player = nil
+        playingID = nil
+    }
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            self?.playingID = nil
+            self?.player = nil
+        }
     }
 }
 
@@ -699,6 +1054,7 @@ struct ScanView: View {
                 }
                 .padding()
             }
+            .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle("识谱")
             .sheet(isPresented: $showCamera) {
                 DocumentScanner { image in
@@ -709,17 +1065,28 @@ struct ScanView: View {
             }
             .onChange(of: photoItem) { _, item in
                 guard let item else { return }
+                // 先切到工作态，相册大图校正期间界面有明确 Loading 反馈
+                isWorking = true
+                outcome = nil
+                savedScore = nil
+                progressText = "正在校正照片…"
                 Task {
                     do {
                         guard let data = try await item.loadTransferable(type: Data.self),
                               let image = UIImage(data: data) else {
                             errorMessage = "无法读取这张照片，请重新选择，或改用“拍摄乐谱”"
+                            isWorking = false
                             photoItem = nil
                             return
                         }
-                        recognize(image)
+                        // 相册照片不经过扫描相机的透视拉直，这里先做文档检测与透视矫正
+                        let prepared = await Task.detached(priority: .userInitiated) {
+                            DocumentCorrector.corrected(image.normalizedUp())
+                        }.value
+                        recognize(prepared, alreadyWorking: true)
                     } catch {
                         errorMessage = "读取照片失败：\(error.localizedDescription)"
+                        isWorking = false
                     }
                     photoItem = nil
                 }
@@ -732,7 +1099,9 @@ struct ScanView: View {
             }
             .sheet(isPresented: $showCorrection) {
                 if let outcome {
-                    ScoreCorrectionView(xml: outcome.document.musicXML, title: outcome.document.title) { xml in
+                    ScoreCorrectionView(xml: outcome.document.musicXML,
+                                        title: outcome.document.title,
+                                        reviewMeasures: outcome.reviewMeasures) { xml in
                         applyCorrection(xml)
                     }
                 }
@@ -779,7 +1148,11 @@ struct ScanView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
         }
-        .padding(.top, 24)
+        .padding(16)
+        .frame(maxWidth: .infinity)
+        .background(Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(.top, 12)
     }
 
     private func resultSection(_ outcome: RecognitionOutcome) -> some View {
@@ -807,6 +1180,32 @@ struct ScanView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+            }
+
+            if !outcome.reviewMeasures.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Label("启发式校对建议（非模型置信度）", systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("去校对") { showCorrection = true }
+                            .font(.caption)
+                    }
+                    ForEach(outcome.reviewMeasures.prefix(8)) { item in
+                        Text("\(item.title)：\(item.reasons.joined(separator: "；"))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if outcome.reviewMeasures.count > 8 {
+                        Text("…等共 \(outcome.reviewMeasures.count) 处")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
             }
 
             Button {
@@ -849,6 +1248,9 @@ struct ScanView: View {
                 .buttonStyle(.bordered)
             }
         }
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private func saveRecognition() {
@@ -859,13 +1261,15 @@ struct ScanView: View {
         guard let saved = library.save(xml: xml, title: title) else { return }
         savedScore = saved
         if let document = MusicXMLParser.parse(xml) {
-            self.outcome = RecognitionOutcome(document: document, warnings: outcome.warnings)
+            self.outcome = RecognitionOutcome(document: document, warnings: outcome.warnings,
+                                              reviewMeasures: ScoreReviewAnalyzer.review(document: document))
         }
     }
 
     private func applyCorrection(_ xml: String) {
         guard let document = MusicXMLParser.parse(xml) else { return }
-        outcome = RecognitionOutcome(document: document, warnings: outcome?.warnings ?? [])
+        outcome = RecognitionOutcome(document: document, warnings: outcome?.warnings ?? [],
+                                     reviewMeasures: ScoreReviewAnalyzer.review(document: document))
         renderer.load(xml)
         if let existing = savedScore {
             library.update(existing, xml: xml)
@@ -873,8 +1277,8 @@ struct ScanView: View {
         }
     }
 
-    private func recognize(_ image: UIImage) {
-        guard !isWorking else { return }
+    private func recognize(_ image: UIImage, alreadyWorking: Bool = false) {
+        guard alreadyWorking || !isWorking else { return }
         isWorking = true
         outcome = nil
         savedScore = nil
@@ -907,7 +1311,8 @@ struct ScanView: View {
                     if let xml = result.musicXML, let document = MusicXMLParser.parse(xml) {
                         outcome = RecognitionOutcome(
                             document: document,
-                            warnings: result.summary.split(separator: "\n").map(String.init)
+                            warnings: result.summary.split(separator: "\n").map(String.init),
+                            reviewMeasures: ScoreReviewAnalyzer.review(document: document)
                         )
                     } else {
                         errorMessage = result.summary.isEmpty ? "没有从照片里识别出乐谱" : result.summary

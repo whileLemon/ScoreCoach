@@ -338,6 +338,7 @@ enum ScoreWebAssets {
           guard++;
         }
         osmd.cursor.show();
+        if (beat <= 0.001) { scrollToCursor(); }
       } catch (e) {}
     }
 

@@ -257,6 +257,11 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "弦谱";
 				INFOPLIST_KEY_NSCameraUsageDescription = "用于拍摄乐谱并识别其中的音符";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "用于倾听你的演奏并判断音准与节奏";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "用于在两台设备之间发现并共享曲库乐谱";
+				INFOPLIST_KEY_NSBonjourServices = (
+					"_scorecoach._tcp",
+					"_scorecoach._udp",
+				);
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -287,6 +292,11 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "弦谱";
 				INFOPLIST_KEY_NSCameraUsageDescription = "用于拍摄乐谱并识别其中的音符";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "用于倾听你的演奏并判断音准与节奏";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "用于在两台设备之间发现并共享曲库乐谱";
+				INFOPLIST_KEY_NSBonjourServices = (
+					"_scorecoach._tcp",
+					"_scorecoach._udp",
+				);
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;

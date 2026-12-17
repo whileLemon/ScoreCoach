@@ -9,8 +9,11 @@ final class AudioPipeline: ObservableObject {
     @Published private(set) var currentMIDI: Int?
     @Published private(set) var currentCents: Double?
 
-    /// 检测到一个稳定的音开始时回调（MIDI 音高、音分偏差、相对开始的秒数）
-    var onNoteStart: ((Int, Double, TimeInterval) -> Void)?
+    /// 降采样后的单声道音频流（供 Basic Pitch 复音识别使用）
+    var onDownsampled: (([Float], Double) -> Void)?
+
+    /// 检测到一个稳定的音开始时回调（MIDI 音高、音分偏差、相对开始的秒数、检测置信度 clarity）
+    var onNoteStart: ((Int, Double, TimeInterval, Double) -> Void)?
     /// 持续发声时每帧回调（MIDI 音高、音分偏差、相对开始的秒数）
     var onPitchUpdate: ((Int, Double, TimeInterval) -> Void)?
     /// 音结束时回调
@@ -36,7 +39,27 @@ final class AudioPipeline: ObservableObject {
     private var candidateFrames = 0
     private var candidateStart: TimeInterval = 0
     private var candidateCents: Double = 0
+    private var candidateCentsList: [Double] = []
+    private var candidateClarity: Double = 0
     private var activeNote: (midi: Int, start: TimeInterval)?
+
+    // 起音（onset）检测：自适应噪声底 + 快起慢落包络，识别同音高重新起音（换弓 / 再次按键）
+    private var envelope: Float = 0
+    private var noiseFloor: Float = 0.004
+    private var lastOnsetTime: TimeInterval = -10
+    private var onsetPending = false
+    private var onsetPendingTime: TimeInterval = -10
+    private var quietFrames = 0
+
+    // 跟练录音
+    private var pendingRecordingURL: URL?
+    private var recordFile: AVAudioFile?
+    private(set) var lastRecordingURL: URL?
+
+    /// 指定下一次 start() 时把麦克风采集写入本地文件（线性 PCM，.caf/.wav 均可）
+    func setRecordingDestination(_ url: URL?) {
+        pendingRecordingURL = url
+    }
 
     private let minFrequency: Double = 60      // 大提琴最低音 C2 约 65Hz，留一点余量
     private let maxFrequency: Double = 1200
@@ -60,7 +83,33 @@ final class AudioPipeline: ObservableObject {
         pending.removeAll()
         samplesConsumed = 0
         candidateMIDI = nil
+        candidateCentsList.removeAll()
         activeNote = nil
+        envelope = 0
+        noiseFloor = 0.004
+        lastOnsetTime = -10
+        onsetPending = false
+        onsetPendingTime = -10
+        quietFrames = 0
+
+        if let url = pendingRecordingURL {
+            try? FileManager.default.removeItem(at: url)
+            let settings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: max(1, Int(format.channelCount)),
+                AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsBigEndianKey: false
+            ]
+            recordFile = try? AVAudioFile(forWriting: url,
+                                          settings: settings,
+                                          commonFormat: .pcmFormatFloat32,
+                                          interleaved: false)
+        } else {
+            recordFile = nil
+        }
+        lastRecordingURL = nil
 
         input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
@@ -72,22 +121,32 @@ final class AudioPipeline: ObservableObject {
         isRunning = true
     }
 
-    func stop() {
-        guard isRunning else { return }
+    /// 停止采集；若停止时仍有未结束的音，返回该音的 (midi, start, end) 供上层同步补齐时长
+    @discardableResult
+    func stop() -> (midi: Int, start: TimeInterval, end: TimeInterval)? {
+        guard isRunning else { return nil }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         metronome.reset()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        var endedNote: (midi: Int, start: TimeInterval, end: TimeInterval)?
         if let note = activeNote {
+            endedNote = (note.midi, note.start, currentTime)
             onNoteEnd?(note.midi, note.start, currentTime)
         }
         activeNote = nil
+        if recordFile != nil {
+            lastRecordingURL = pendingRecordingURL
+        }
+        recordFile = nil
+        pendingRecordingURL = nil
         isRunning = false
         DispatchQueue.main.async {
             self.level = 0
             self.currentMIDI = nil
             self.currentCents = nil
         }
+        return endedNote
     }
 
     /// 跟练节拍器：与麦克风采集共用同一个音频引擎输出
@@ -147,6 +206,9 @@ final class AudioPipeline: ObservableObject {
         }
 
         samplesConsumed += count
+        if let file = recordFile {
+            try? file.write(from: buffer)
+        }
         let rms = mono.reduce(Float(0)) { $0 + $1 * $1 } / Float(count)
         let level = sqrt(max(rms, 0))
         DispatchQueue.main.async { self.level = min(1, level * 6) }
@@ -163,8 +225,10 @@ final class AudioPipeline: ObservableObject {
                 i += downFactor
             }
             pending.append(contentsOf: down)
+            onDownsampled?(down, downRate)
         } else {
             pending.append(contentsOf: mono)
+            onDownsampled?(mono, downRate)
         }
 
         while pending.count >= analysisWindow {
@@ -172,28 +236,75 @@ final class AudioPipeline: ObservableObject {
             pending.removeFirst(hop)
 
             let frameStart = currentTime - Double(pending.count) / downRate
+            let frameEnergy = frame.reduce(Float(0)) { $0 + $1 * $1 } / Float(frame.count)
+            let frameRMS = sqrt(max(0, frameEnergy))
             let detection = YIN.detect(frame, sampleRate: downRate,
                                        minFrequency: minFrequency,
                                        maxFrequency: maxFrequency,
                                        threshold: 0.16, tolerance: 0.85)
-            process(detection: detection, at: max(0, frameStart))
+            process(detection: detection, at: max(0, frameStart), rms: frameRMS)
         }
     }
 
-    private func process(detection: YIN.Detection?, at time: TimeInterval) {
+    /// 更新自适应包络并返回「这一帧是否像起音」。噪声底随环境缓慢跟随，不再依赖固定响度阈值。
+    private func advanceEnvelope(rms: Float) -> Bool {
+        if rms < noiseFloor + 0.006 {
+            noiseFloor += (rms - noiseFloor) * 0.06
+        }
+        noiseFloor = min(max(noiseFloor, 0.0015), 0.03)
+
+        let decayed = envelope * 0.78   // 每帧约 46ms，快起慢落
+        let threshold = max(decayed * 1.4 + 0.002, noiseFloor * 2.0)
+        let rise = rms - decayed
+        let candidate = rms > 0.005
+            && rms > threshold
+            && rise > max(0.002, noiseFloor * 0.5)
+        envelope = max(rms, decayed)
+        return candidate
+    }
+
+    private static func median(_ values: [Double]) -> Double {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        return sorted[sorted.count / 2]
+    }
+
+    private func endActiveNote(at time: TimeInterval) {
+        candidateMIDI = nil
+        candidateFrames = 0
+        candidateCentsList.removeAll()
+        guard let note = activeNote else { return }
+        activeNote = nil
+        DispatchQueue.main.async {
+            self.currentMIDI = nil
+            self.currentCents = nil
+        }
+        onNoteEnd?(note.midi, note.start, time)
+    }
+
+    private func process(detection: YIN.Detection?, at time: TimeInterval, rms: Float) {
+        // 包络每帧都更新，但起音候选要等有效音高帧才「消费」，避免敲击瞬间 YIN 失败把起音空耗掉
+        let candidateOnset = advanceEnvelope(rms: rms)
+
+        if candidateOnset, time - lastOnsetTime > 0.07 {
+            onsetPending = true
+            onsetPendingTime = time
+            lastOnsetTime = time
+        }
+
         guard let detection else {
-            candidateMIDI = nil
-            candidateFrames = 0
-            if let note = activeNote {
-                activeNote = nil
-                DispatchQueue.main.async {
-                    self.currentMIDI = nil
-                    self.currentCents = nil
-                }
-                onNoteEnd?(note.midi, note.start, time)
-            }
+            quietFrames = 0
+            endActiveNote(at: time)
             return
         }
+
+        // 极低能量的残留噪声：连续两帧才判定为收音结束，避免抖动切音
+        if rms < 0.005 {
+            quietFrames += 1
+            if quietFrames >= 2 { endActiveNote(at: time) }
+            return
+        }
+        quietFrames = 0
 
         DispatchQueue.main.async {
             self.currentMIDI = detection.midi
@@ -201,12 +312,35 @@ final class AudioPipeline: ObservableObject {
         }
         onPitchUpdate?(detection.midi, detection.cents, time)
 
+        var onset = false
+        if onsetPending {
+            if time - onsetPendingTime <= 0.16 { onset = true }
+            onsetPending = false
+        }
+
+        // 同音高持续期间检测到新的起音：立即切分并重新触发，不再等 3 帧
+        if onset, let note = activeNote, note.midi == detection.midi {
+            activeNote = nil
+            onNoteEnd?(note.midi, note.start, time)
+            activeNote = (detection.midi, time)
+            candidateMIDI = detection.midi
+            candidateFrames = 3
+            candidateStart = time
+            candidateCents = detection.cents
+            candidateCentsList = [detection.cents]
+            candidateClarity = detection.clarity
+            onNoteStart?(detection.midi, detection.cents, time, detection.clarity)
+            return
+        }
+
         if let candidate = candidateMIDI, candidate == detection.midi {
             candidateFrames += 1
-            candidateCents = detection.cents
+            candidateCentsList.append(detection.cents)
+            candidateCents = Self.median(candidateCentsList)
+            candidateClarity = detection.clarity
             if candidateFrames == 3, activeNote == nil {
                 activeNote = (detection.midi, candidateStart)
-                onNoteStart?(detection.midi, candidateCents, candidateStart)
+                onNoteStart?(detection.midi, candidateCents, candidateStart, candidateClarity)
             }
         } else {
             if let note = activeNote, note.midi != detection.midi {
@@ -218,6 +352,8 @@ final class AudioPipeline: ObservableObject {
                 candidateFrames = 1
                 candidateStart = time
                 candidateCents = detection.cents
+                candidateCentsList = [detection.cents]
+                candidateClarity = detection.clarity
             }
         }
     }

@@ -15,6 +15,7 @@ struct OMRConfig {
 struct RecognitionOutcome {
     var document: ScoreDocument
     var warnings: [String]
+    var reviewMeasures: [MeasureReview] = []
 }
 
 enum OMRError: LocalizedError {
