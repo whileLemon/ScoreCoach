@@ -1,0 +1,10 @@
+.DS_Store
+build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+LocalPackages/OnnxRuntimeSPM/build/
+.uploads/
+ScoreCoach.xcodeproj/-I/
+ScoreCoach.xcodeproj/-Xcc/
