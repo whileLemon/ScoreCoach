@@ -437,24 +437,35 @@ enum ScoreWebAssets {
       if (!highlightMeasures || measureIndex < 0 || measureIndex >= highlightMeasures.length) { return; }
       var entries = highlightMeasures[measureIndex];
       if (!entries || entries.length === 0) { return; }
-      var best = null;
+      // 找到与当前拍最接近的时间差，然后把同一时刻的所有发声音符都收集起来：
+      // 多谱表（钢琴左右手）与同谱表多声部同时发声时都要一起亮，而不是只亮其中一个声部。
       var bestDiff = 999;
       for (var i = 0; i < entries.length; i++) {
         var diff = Math.abs(entries[i].beat - beat);
-        if (diff < bestDiff) { bestDiff = diff; best = entries[i]; }
+        if (diff < bestDiff) { bestDiff = diff; }
       }
-      if (!best || bestDiff > 0.08) { return; }
-      for (var k = 0; k < best.notes.length; k++) {
-        var note = best.notes[k];
+      if (bestDiff > 0.08) { return; }
+      var targets = [];
+      for (var e = 0; e < entries.length; e++) {
+        if (Math.abs(entries[e].beat - beat) > 0.08) { continue; }
+        var notesAtBeat = entries[e].notes || [];
+        for (var n = 0; n < notesAtBeat.length; n++) {
+          if (targets.indexOf(notesAtBeat[n]) < 0) { targets.push(notesAtBeat[n]); }
+        }
+      }
+      var glowing = [];
+      for (var k = 0; k < targets.length; k++) {
+        var note = targets[k];
         try {
           if (note.setColor) { note.setColor('#FF6D00', {applyToBeams: false}); }
           var els = glowElementsForNote(note);
           for (var j = 0; j < els.length; j++) {
             els[j].style.filter = 'drop-shadow(0 0 2px #FFD54F) drop-shadow(0 0 5px #FF9800)';
           }
+          glowing.push(note);
         } catch (e) {}
       }
-      glowingNotes = best.notes.slice();
+      glowingNotes = glowing;
     }
 
     function setTapDetection(enabled) {

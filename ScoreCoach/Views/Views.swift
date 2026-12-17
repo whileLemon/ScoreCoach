@@ -1015,7 +1015,9 @@ struct ScanView: View {
     private let processor = OMRProcessor()
 
     @State private var showCamera = false
-    @State private var photoItem: PhotosPickerItem?
+    @State private var photoItems: [PhotosPickerItem] = []
+    @State private var pickedPages: [PickedPage] = []
+    @State private var showPageReview = false
     @State private var isWorking = false
     @State private var progressText = ""
     @State private var outcome: RecognitionOutcome?
@@ -1059,37 +1061,21 @@ struct ScanView: View {
             .sheet(isPresented: $showCamera) {
                 DocumentScanner { image in
                     showCamera = false
-                    if let image { recognize(image) }
+                    if let image {
+                        recognize(pages: [PickedPage(image: image.normalizedUp())],
+                                  correctDocuments: false)
+                    }
                 }
                 .ignoresSafeArea()
             }
-            .onChange(of: photoItem) { _, item in
-                guard let item else { return }
-                // 先切到工作态，相册大图校正期间界面有明确 Loading 反馈
-                isWorking = true
-                outcome = nil
-                savedScore = nil
-                progressText = "正在校正照片…"
-                Task {
-                    do {
-                        guard let data = try await item.loadTransferable(type: Data.self),
-                              let image = UIImage(data: data) else {
-                            errorMessage = "无法读取这张照片，请重新选择，或改用“拍摄乐谱”"
-                            isWorking = false
-                            photoItem = nil
-                            return
-                        }
-                        // 相册照片不经过扫描相机的透视拉直，这里先做文档检测与透视矫正
-                        let prepared = await Task.detached(priority: .userInitiated) {
-                            DocumentCorrector.corrected(image.normalizedUp())
-                        }.value
-                        recognize(prepared, alreadyWorking: true)
-                    } catch {
-                        errorMessage = "读取照片失败：\(error.localizedDescription)"
-                        isWorking = false
-                    }
-                    photoItem = nil
+            .sheet(isPresented: $showPageReview, onDismiss: { pickedPages = [] }) {
+                PhotoPagesReviewView(pages: pickedPages) { pages in
+                    recognize(pages: pages, correctDocuments: true)
                 }
+            }
+            .onChange(of: photoItems) { _, items in
+                guard !items.isEmpty else { return }
+                loadPhotoPages(items)
             }
             .alert("识谱失败", isPresented: Binding(get: { errorMessage != nil },
                                                     set: { if !$0 { errorMessage = nil } })) {
@@ -1136,14 +1122,14 @@ struct ScanView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
 
-            PhotosPicker(selection: $photoItem, matching: .images) {
-                Label("从相册选一张", systemImage: "photo")
+            PhotosPicker(selection: $photoItems, maxSelectionCount: 20, matching: .images) {
+                Label("从相册选照片（可多张）", systemImage: "photo.on.rectangle.angled")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
             .controlSize(.large)
 
-            Text("在本机离线识别，首次使用会自动下载约 140MB 的识别模型")
+            Text("在本机离线识别，首次使用会自动下载约 140MB 的识别模型；多张照片会按预览中的顺序合并成一首曲子")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -1277,8 +1263,48 @@ struct ScanView: View {
         }
     }
 
-    private func recognize(_ image: UIImage, alreadyWorking: Bool = false) {
-        guard alreadyWorking || !isWorking else { return }
+    private func loadPhotoPages(_ items: [PhotosPickerItem]) {
+        isWorking = true
+        outcome = nil
+        savedScore = nil
+        progressText = "正在读取所选照片…"
+        Task {
+            var pages: [PickedPage] = []
+            for item in items {
+                guard let data = try? await item.loadTransferable(type: Data.self),
+                      let image = UIImage(data: data) else { continue }
+                pages.append(PickedPage(image: Self.preparedPageImage(image)))
+            }
+            await MainActor.run {
+                photoItems = []
+                isWorking = false
+                if pages.isEmpty {
+                    errorMessage = "无法读取所选照片，请重新选择，或改用“拍摄乐谱”"
+                } else {
+                    pickedPages = pages
+                    showPageReview = true
+                }
+            }
+        }
+    }
+
+    /// 相册照片先按最长边缩放，避免多张原图同时驻留内存；3000px 对印刷乐谱识别足够
+    private static func preparedPageImage(_ image: UIImage, maxDimension: CGFloat = 3000) -> UIImage {
+        let source = image.normalizedUp()
+        let longest = max(source.size.width, source.size.height)
+        guard longest > maxDimension else { return source }
+        let scale = maxDimension / longest
+        let size = CGSize(width: (source.size.width * scale).rounded(),
+                          height: (source.size.height * scale).rounded())
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            source.draw(in: CGRect(origin: .zero, size: size))
+        }
+    }
+
+    private func recognize(pages: [PickedPage], correctDocuments: Bool) {
+        guard !pages.isEmpty, !isWorking else { return }
         isWorking = true
         outcome = nil
         savedScore = nil
@@ -1294,9 +1320,29 @@ struct ScanView: View {
                 return
             }
 
+            var images: [UIImage] = []
+            for (index, page) in pages.enumerated() {
+                if correctDocuments {
+                    await MainActor.run {
+                        progressText = "正在校正第 \(index + 1)/\(pages.count) 张照片…"
+                    }
+                    let prepared = await Task.detached(priority: .userInitiated) {
+                        DocumentCorrector.corrected(page.image)
+                    }.value
+                    images.append(prepared)
+                } else {
+                    images.append(page.image)
+                }
+            }
+
             await MainActor.run { progressText = "正在识谱…" }
             do {
-                let result = try await processor.process(image: image.normalizedUp()) { stage in
+                let result = try await processor.process(images: images) { index, total in
+                    guard total > 1 else { return }
+                    Task { @MainActor in
+                        progressText = "正在识谱（第 \(index + 1)/\(total) 页）…"
+                    }
+                } onStage: { stage in
                     let text: String
                     switch stage {
                     case .preprocessing: text = "正在预处理照片…"
@@ -1309,11 +1355,25 @@ struct ScanView: View {
                 }
                 await MainActor.run {
                     if let xml = result.musicXML, let document = MusicXMLParser.parse(xml) {
+                        var warnings = result.summary.split(separator: "\n").map(String.init)
+                        if images.count > 1 {
+                            // 多页时跳过空白/封面页要明确告诉用户，避免以为整份都识别了
+                            let detectedPages = Set(result.parsedStaves.map(\.pageIndex))
+                            let missing = (0..<images.count).filter { !detectedPages.contains($0) }
+                            if !missing.isEmpty {
+                                let list = missing.map { String($0 + 1) }.joined(separator: "、")
+                                warnings.insert("第 \(list) 页未检测到五线谱，已跳过", at: 0)
+                            }
+                        }
                         outcome = RecognitionOutcome(
                             document: document,
-                            warnings: result.summary.split(separator: "\n").map(String.init),
+                            warnings: warnings,
                             reviewMeasures: ScoreReviewAnalyzer.review(document: document)
                         )
+                    } else if result.parsedStaves.isEmpty {
+                        errorMessage = images.count > 1
+                            ? "没有检测到五线谱：这 \(images.count) 张照片里都没有可识别的五线谱或音符，请确认拍的是清晰、正对镜头的印刷乐谱。"
+                            : "没有检测到五线谱：请确认照片是清晰、正对镜头的印刷乐谱，而不是封面、文字页或生活照。"
                     } else {
                         errorMessage = result.summary.isEmpty ? "没有从照片里识别出乐谱" : result.summary
                     }
@@ -1323,6 +1383,106 @@ struct ScanView: View {
                 await MainActor.run {
                     errorMessage = error.localizedDescription
                     isWorking = false
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 相册多页预览与排序
+
+struct PickedPage: Identifiable {
+    let id = UUID()
+    let image: UIImage
+}
+
+/// 从相册选择多张照片后的预览/排序页：轻点看大图，右上角“排序”后可拖动调整顺序
+struct PhotoPagesReviewView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var pages: [PickedPage]
+    @State private var previewPage: PickedPage?
+    @State private var editMode: EditMode = .inactive
+    private let onConfirm: ([PickedPage]) -> Void
+
+    init(pages: [PickedPage], onConfirm: @escaping ([PickedPage]) -> Void) {
+        _pages = State(initialValue: pages)
+        self.onConfirm = onConfirm
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(Array(pages.enumerated()), id: \.element.id) { index, page in
+                    Button {
+                        previewPage = page
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(uiImage: page.image)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 56, height: 76)
+                                .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("第 \(index + 1) 页")
+                                    .font(.subheadline.weight(.medium))
+                                Text("轻点预览大图，识谱时按此顺序拼接")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+                .onMove { pages.move(fromOffsets: $0, toOffset: $1) }
+                .onDelete { pages.remove(atOffsets: $0) }
+            }
+            .environment(\.editMode, $editMode)
+            .navigationTitle("预览与排序")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItemGroup(placement: .confirmationAction) {
+                    Button(editMode == .active ? "完成" : "排序") {
+                        withAnimation {
+                            editMode = editMode == .active ? .inactive : .active
+                        }
+                    }
+                    Button("开始识谱") {
+                        onConfirm(pages)
+                        dismiss()
+                    }
+                    .disabled(pages.isEmpty)
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                Text("共 \(pages.count) 张照片；顺序即识别与拼接顺序，删除可去掉误选的照片")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(.bar)
+            }
+            .fullScreenCover(item: $previewPage) { page in
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                    Image(uiImage: page.image)
+                        .resizable()
+                        .scaledToFit()
+                }
+                .onTapGesture { previewPage = nil }
+                .overlay(alignment: .topTrailing) {
+                    Button {
+                        previewPage = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title)
+                            .foregroundStyle(.white.opacity(0.85))
+                    }
+                    .padding()
                 }
             }
         }
